@@ -1,6 +1,6 @@
 # Homebridge WLED Prometheus
 
-Плагин Homebridge для WLED в стиле homebridge-govee. На каждое устройство WLED он создаёт два аксессуара:
+Плагин Homebridge для WLED в стиле homebridge-govee-direct. На каждое устройство WLED он создаёт два аксессуара:
 
 | Аксессуар | Что делает |
 |---|---|
