@@ -1,13 +1,15 @@
-import type { API, CharacteristicValue, Logging, PlatformAccessory, Service } from 'homebridge'
-import { activeInputFor, type ModeInput } from './logic.js'
-import { SOLID_INPUT_ID } from './settings.js'
-import type { WledClient, WledState } from './wled.js'
+import type { API, Logging, PlatformAccessory, Service } from 'homebridge'
+import { activeInputFor, type ModeInput, type StickyInput } from './logic.js'
+import { PRESET_CONFIRM_MS, SOLID_INPUT_ID } from './settings.js'
+import { mainSegment, type WledClient, type WledState } from './wled.js'
 
 export interface ModesHandlers {
   /** Called when "Solid" is picked. */
-  onSolid: () => Promise<void>
+  onSolid: () => void
   /** Called when the TV is switched on (defaults to Solid). */
   onPowerOn: () => void
+  /** Called when the TV is switched off. */
+  onPowerOff: () => void
   /** Called when a preset is picked, before it is sent to WLED. */
   onPreset: () => void
 }
@@ -21,6 +23,10 @@ export class ModesAccessory {
   readonly service: Service
   private inputs: ModeInput[] = []
   private current?: number
+  /** Last preset input the device confirmed (state.ps) and its effect, for when WLED forgets the ID. */
+  private sticky?: StickyInput
+  /** A preset picked in Home that the device has not confirmed yet. */
+  private requested?: { id: number, at: number }
 
   constructor(
     private readonly api: API,
@@ -49,19 +55,25 @@ export class ModesAccessory {
       .onGet(() => (this.client.state?.on ? C.Active.ACTIVE : C.Active.INACTIVE))
       .onSet((v) => {
         this.log.info('[%s] HomeKit set Active %s', this.label, v)
-        return this.setActive(v)
+        this.ensureReachable()
+        if (v === C.Active.ACTIVE) this.handlers.onPowerOn()
+        else this.handlers.onPowerOff()
       })
     this.service.getCharacteristic(C.ActiveIdentifier)
       .onGet(() => this.current ?? SOLID_INPUT_ID)
       .onSet((v) => {
         this.log.info('[%s] HomeKit set ActiveIdentifier %s', this.label, v)
-        return this.setInput(v as number)
+        this.ensureReachable()
+        this.setInput(v as number)
       })
     this.service.getCharacteristic(C.RemoteKey).onSet(() => undefined)
   }
 
-  private commError(): Error {
-    return new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+  /** A write to a device that stopped answering fails at once, so Home shows "No Response". */
+  private ensureReachable(): void {
+    if (this.client.online === false) {
+      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    }
   }
 
   /** Creates, renames and removes input services so they match `inputs`. */
@@ -96,21 +108,7 @@ export class ModesAccessory {
     this.log.debug('[%s] inputs: %s', this.label, inputs.map(i => `${i.id}=${i.name}`).join(', '))
   }
 
-  private async setActive(v: CharacteristicValue): Promise<void> {
-    const on = v === this.api.hap.Characteristic.Active.ACTIVE
-    if (on) {
-      this.handlers.onPowerOn()
-      return
-    }
-    try {
-      await this.client.setState({ on })
-    } catch (err) {
-      this.log.warn('[%s] could not switch %s: %s', this.label, on ? 'on' : 'off', (err as Error).message)
-      throw this.commError()
-    }
-  }
-
-  private async setInput(id: number): Promise<void> {
+  private setInput(id: number): void {
     const input = this.inputs.find(i => i.id === id)
     if (!input) {
       this.log.warn('[%s] Home asked for unknown input %s (known: %s)', this.label, id, this.inputs.map(i => i.id).join(', '))
@@ -119,23 +117,29 @@ export class ModesAccessory {
     this.current = id
     this.log.info('[%s] mode: %s', this.label, input.name)
     if (id === SOLID_INPUT_ID) {
-      await this.handlers.onSolid()
+      this.requested = undefined
+      this.handlers.onSolid()
       return
     }
+    this.requested = { id, at: Date.now() }
     this.handlers.onPreset()
-    try {
-      await this.client.setState({ on: true, ps: id })
-    } catch (err) {
-      this.log.warn('[%s] could not start preset %s: %s', this.label, id, (err as Error).message)
-      throw this.commError()
-    }
+    this.client.send({ on: true, ps: id })
   }
 
   updateFromState(state: WledState): void {
     const C = this.api.hap.Characteristic
     this.service.updateCharacteristic(C.Active, state.on ? C.Active.ACTIVE : C.Active.INACTIVE)
+    const ids = this.inputs.map(i => i.id)
+    const fx = mainSegment(state)?.fx
+    if (state.ps > 0 && ids.includes(state.ps) && fx !== undefined) this.sticky = { id: state.ps, fx }
+    if (this.requested) {
+      // Until WLED has loaded the picked preset, its states show what ran before it
+      if (state.ps === this.requested.id || Date.now() - this.requested.at >= PRESET_CONFIRM_MS) this.requested = undefined
+      else return
+    }
     // Like govee-direct: an effect that has no input shows as Solid ("Normal Light")
-    const id = activeInputFor(state, this.inputs.map(i => i.id)) ?? SOLID_INPUT_ID
+    const id = activeInputFor(state, ids, this.sticky) ?? SOLID_INPUT_ID
+    if (id === SOLID_INPUT_ID) this.sticky = undefined
     if (id !== this.current) {
       this.current = id
       this.service.updateCharacteristic(C.ActiveIdentifier, id)

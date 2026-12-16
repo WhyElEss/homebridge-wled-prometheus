@@ -37,14 +37,23 @@ export function buildInputs(
   return { inputs, missing }
 }
 
+/** The input last confirmed by the device and the effect it runs: WLED forgets the preset ID on any change. */
+export interface StickyInput {
+  id: number
+  fx: number
+}
+
 /**
  * Which input the TV should show for a WLED state:
- * the running preset if it is one of the inputs, else Solid when the main segment runs effect 0,
- * else undefined (some other effect: leave the selection as it is).
+ * the running preset if it is one of the inputs; Solid when the main segment runs effect 0;
+ * the last confirmed preset input while its effect still runs (WLED reports ps -1 after a brightness
+ * change, json.cpp/led.cpp: any state change clears currentPreset); else undefined (some other effect).
  */
-export function activeInputFor(state: WledState, inputIds: number[]): number | undefined {
+export function activeInputFor(state: WledState, inputIds: number[], sticky?: StickyInput): number | undefined {
   if (state.ps > 0 && inputIds.includes(state.ps)) return state.ps
-  if (mainSegment(state)?.fx === 0) return SOLID_INPUT_ID
+  const fx = mainSegment(state)?.fx
+  if (fx === 0) return SOLID_INPUT_ID
+  if (sticky && inputIds.includes(sticky.id) && fx === sticky.fx) return sticky.id
   return undefined
 }
 

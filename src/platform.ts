@@ -92,20 +92,35 @@ export class PrometheusPlatform implements DynamicPlatformPlugin {
     const modes = new ModesAccessory(this.api, this.log, m.acc, client, modesName, {
       onSolid: () => light.normalLight('Solid input'),
       onPowerOn: () => light.powerOn('tv'),
+      onPowerOff: () => light.powerOff(),
       onPreset: () => light.presetChosen(),
     })
 
     let devicePresets: WledPreset[] | undefined
-    try {
-      devicePresets = await client.getPresets()
-    } catch (err) {
-      this.log.warn('[%s] could not read presets (%s); retrying every minute', dev.name, (err as Error).message)
-    }
-    const applyInputs = (): void => {
+    let presetsReadAt = 0
+    let shownInputs = ''
+    /** Rebuilds the inputs; true when they changed. */
+    const applyInputs = (): boolean => {
       const { inputs, missing } = buildInputs(dev.presets, devicePresets, dev.solidName || 'Solid')
+      const key = JSON.stringify(inputs)
+      if (key === shownInputs) return false
+      shownInputs = key
       if (missing.length) this.log.warn('[%s] presets not found on the device: %s', dev.name, missing.join(', '))
       modes.setInputs(inputs)
+      return true
     }
+    const readPresets = async (): Promise<boolean> => {
+      try {
+        devicePresets = await client.getPresets()
+        presetsReadAt = Date.now()
+        return true
+      } catch (err) {
+        this.log.debug('[%s] could not read presets: %s', dev.name, (err as Error).message)
+        return false
+      }
+    }
+
+    if (!await readPresets()) this.log.warn('[%s] could not read presets; retrying every minute', dev.name)
     applyInputs()
 
     if (external) {
@@ -117,19 +132,25 @@ export class PrometheusPlatform implements DynamicPlatformPlugin {
       this.api.updatePlatformAccessories([m.acc])
     }
 
+    /** Presets renamed, added or deleted in WLED show up in Home without a restart. */
+    const refreshInputs = async (): Promise<boolean> => {
+      if (!await readPresets()) return false
+      if (applyInputs()) {
+        if (!external) this.api.updatePlatformAccessories([m.acc])
+        this.log.info('[%s] inputs updated from the device presets', dev.name)
+      }
+      return true
+    }
     if (!devicePresets) {
       const retry = async (): Promise<void> => {
-        try {
-          devicePresets = await client.getPresets()
-          applyInputs()
-          if (!external) this.api.updatePlatformAccessories([m.acc])
-          this.log.info('[%s] presets loaded', dev.name)
-        } catch {
-          this.timers.push(setTimeout(() => void retry(), PRESET_RETRY_MS))
-        }
+        if (!await refreshInputs()) this.timers.push(setTimeout(() => void retry(), PRESET_RETRY_MS))
       }
       this.timers.push(setTimeout(() => void retry(), PRESET_RETRY_MS))
     }
+    // Each WebSocket (re)connect: the device may have rebooted or been edited meanwhile
+    client.on('connected', () => {
+      if (Date.now() - presetsReadAt > PRESET_RETRY_MS) void refreshInputs()
+    })
 
     client.on('state', (state) => {
       light.updateFromState(state)

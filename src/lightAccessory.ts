@@ -1,17 +1,20 @@
 import type { API, CharacteristicValue, Logging, PlatformAccessory, Service } from 'homebridge'
 import { briToHk, hkToBri, hsToRgb, kelvinToRgb, miredToKelvin, rgbDistance, rgbToHs, type Rgb } from './color.js'
 import { isSolid } from './logic.js'
-import { MIRED_MAX, MIRED_MIN } from './settings.js'
-import { primaryColor, type WledClient, type WledState } from './wled.js'
+import { MIRED_MAX, MIRED_MIN, PRESET_CONFIRM_MS } from './settings.js'
+import { primaryColor, type Patch, type WledClient, type WledState } from './wled.js'
 
 /**
  * Behaviour follows the owner's rules from homebridge-govee-direct (govee-device.ts):
  * - "Normal light" is Solid in the colour temperature (Adaptive Lighting's when it is on);
- * - power-on, the Modes "Solid" input and a redundant lamp ON go to normal light at 100 %,
- *   unless the same gesture brought a brightness, a colour or a preset;
+ * - power-on, the Modes "Solid" input and a redundant lamp ON go to normal light at
+ *   powerOnBrightness, unless the same gesture brought a brightness, a colour or a preset;
  * - a colour picked on a lamp that is off is not sent; the lamp comes on in it;
  * - Adaptive Lighting's background steps are sent only while the lamp is on in normal light,
  *   except right after iOS (re)wrote the transition (a scene switching back to AL).
+ *
+ * Every SET handler answers HomeKit at once: commands go to the device's queue (WledClient.send).
+ * Only a device known to be unreachable makes a write fail.
  */
 type Mode = 'normal' | 'rgb' | 'effect'
 
@@ -20,7 +23,7 @@ const SCENE_BATCH_GRACE_MS = 2000
 /** A controller write within this window after iOS (re)wrote the AL transition re-enables normal light. */
 const AL_ACTIVATION_WINDOW_MS = 5000
 /** After power-on, wait this long for a preset, colour or brightness from the same gesture. */
-const POWER_ON_DELAY_MS = 400
+export const POWER_ON_DELAY_MS = 400
 const COLOR_DEBOUNCE_MS = 150
 /** A colour that differs from the one we sent by more than this was set outside HomeKit. */
 const FOREIGN_COLOR_THRESHOLD = 8
@@ -66,19 +69,24 @@ export class LightAccessory {
 
     this.service.getCharacteristic(C.On).onSet((v) => {
       this.heard('On', v)
-      return this.setOn(!!v)
+      this.ensureReachable()
+      if (v) this.powerOn('lamp')
+      else this.powerOff()
     })
     this.service.getCharacteristic(C.Brightness).onSet((v) => {
       this.heard('Brightness', v)
-      return this.setBrightness(v as number)
+      this.ensureReachable()
+      this.setBrightness(v as number)
     })
     this.service.getCharacteristic(C.Hue).onSet((v) => {
       this.heard('Hue', v)
+      this.ensureReachable()
       this.hue = v as number
       this.chooseColor()
     })
     this.service.getCharacteristic(C.Saturation).onSet((v) => {
       this.heard('Saturation', v)
+      this.ensureReachable()
       this.sat = v as number
       this.chooseColor()
     })
@@ -88,7 +96,10 @@ export class LightAccessory {
       .setProps({ minValue: MIRED_MIN, maxValue: MIRED_MAX })
       .onSet((v, context) => {
         const fromAl = typeof context === 'object' && context !== null && 'controller' in context
-        if (!fromAl) this.heard('ColorTemperature', v)
+        if (!fromAl) {
+          this.heard('ColorTemperature', v)
+          this.ensureReachable()
+        }
         this.setColorTemperature(v as number, fromAl)
       })
 
@@ -120,28 +131,22 @@ export class LightAccessory {
     this.log.info('[%s] HomeKit set %s=%s (+%d ms)', this.label, name, String(value), gap)
   }
 
-  private commError(): Error {
-    return new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+  /** A write to a device that stopped answering fails at once, so Home shows "No Response". */
+  private ensureReachable(): void {
+    if (this.client.online === false) {
+      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    }
   }
 
   get currentMode(): Mode {
     return this.mode
   }
 
-  private setMode(mode: Mode): void {
-    this.mode = mode
+  private send(patch: Patch): void {
+    this.client.send(patch)
   }
 
-  private async send(patch: Record<string, unknown>, what: string): Promise<void> {
-    try {
-      await this.client.setState(patch)
-    } catch (err) {
-      this.log.warn('[%s] could not %s: %s', this.label, what, (err as Error).message)
-      throw this.commError()
-    }
-  }
-
-  private solidPatch(rgb: Rgb): Record<string, unknown> {
+  private solidPatch(rgb: Rgb): Patch {
     this.lastSent = rgb
     return { seg: [{ id: this.client.state?.mainseg ?? 0, fx: 0, col: [rgb] }] }
   }
@@ -164,20 +169,24 @@ export class LightAccessory {
    * Normal light: Solid in the current colour temperature, on.
    * Brightness changes only when the screen was off (power-on brightness); otherwise it is kept.
    */
-  async normalLight(reason: string): Promise<void> {
+  normalLight(reason: string): void {
     this.cancelPowerOn()
     this.colorChosenWhileOff = false
     this.setMode('normal')
     this.lastSentMireds = this.mireds
     this.showMireds(this.mireds)
     const wasOn = this.client.state?.on ?? false
-    const patch: Record<string, unknown> = { on: true, ...this.solidPatch(kelvinToRgb(miredToKelvin(this.mireds))) }
+    const patch: Patch = { on: true, ...this.solidPatch(kelvinToRgb(miredToKelvin(this.mireds))) }
     if (!wasOn) {
       patch.bri = this.powerOnBri()
       this.service.updateCharacteristic(this.C.Brightness, briToHk(patch.bri as number))
     }
     this.log.info('[%s] normal light (%s), %s K', this.label, reason, miredToKelvin(this.mireds))
-    await this.send(patch, 'switch to normal light')
+    this.send(patch)
+  }
+
+  private setMode(mode: Mode): void {
+    this.mode = mode
   }
 
   /**
@@ -191,9 +200,9 @@ export class LightAccessory {
       const recentChoice = Date.now() - this.lastChoiceAt < SCENE_BATCH_GRACE_MS
       if (source === 'lamp' && this.mode !== 'normal' && !recentChoice) {
         // A scene that includes this lamp always writes On=true: that is how it pulls the lamp back to normal light
-        void this.normalLight('lamp ON while in ' + this.mode).catch(() => undefined)
+        this.normalLight('lamp ON while in ' + this.mode)
       } else if (source === 'lamp' && !recentChoice) {
-        void this.send({ on: true }, 'switch on').catch(() => undefined)
+        this.send({ on: true })
       }
       // A redundant Active from the TV must never undo a just-selected preset
       return
@@ -206,11 +215,17 @@ export class LightAccessory {
         this.colorChosenWhileOff = false
         const bri = this.powerOnBri()
         this.log.info('[%s] on in the colour chosen while off', this.label)
-        void this.send({ on: true, bri, ...this.solidPatch(hsToRgb(this.hue, this.sat)) }, 'switch on').catch(() => undefined)
+        this.send({ on: true, bri, ...this.solidPatch(hsToRgb(this.hue, this.sat)) })
         return
       }
-      void this.normalLight('power on').catch(() => undefined)
+      this.normalLight('power on')
     }, POWER_ON_DELAY_MS)
+  }
+
+  /** Off from the lamp or the Modes TV; also drops a power-on still waiting for its gesture. */
+  powerOff(): void {
+    this.cancelPowerOn()
+    this.send({ on: false })
   }
 
   private cancelPowerOn(): void {
@@ -226,21 +241,12 @@ export class LightAccessory {
     this.setMode('effect')
   }
 
-  private async setOn(on: boolean): Promise<void> {
-    if (on) {
-      this.powerOn('lamp')
-      return
-    }
-    this.cancelPowerOn()
-    await this.send({ on: false }, 'switch off')
-  }
-
-  private async setBrightness(v: number): Promise<void> {
+  private setBrightness(v: number): void {
     this.lastBrightness = v
     this.lastBrightnessAt = Date.now()
     if (this.powerOnTimer) return // goes out with the power-on
     if (!(this.client.state?.on ?? false)) return // HomeKit sends On with it when it means to light the lamp
-    await this.send({ bri: hkToBri(v) }, 'set brightness')
+    this.send({ bri: hkToBri(v) })
   }
 
   /** Hue and saturation arrive as two writes; handle them together. */
@@ -256,7 +262,7 @@ export class LightAccessory {
         this.colorChosenWhileOff = true
         return
       }
-      void this.send(this.solidPatch(hsToRgb(this.hue, this.sat)), 'set colour').catch(() => undefined)
+      this.send(this.solidPatch(hsToRgb(this.hue, this.sat)))
     }, COLOR_DEBOUNCE_MS)
   }
 
@@ -271,13 +277,13 @@ export class LightAccessory {
       this.showMireds(mireds)
       if (!on || this.powerOnTimer) return
       this.lastSentMireds = mireds
-      void this.send(this.solidPatch(kelvinToRgb(miredToKelvin(mireds))), 'set colour temperature').catch(() => undefined)
+      this.send(this.solidPatch(kelvinToRgb(miredToKelvin(mireds))))
       return
     }
     if (!on) return
     if (this.mode !== 'normal' || (this.client.state && !isSolid(this.client.state))) {
       if (Date.now() - this.lastAlConfiguredAt < AL_ACTIVATION_WINDOW_MS) {
-        void this.normalLight('Adaptive Lighting switched on').catch(() => undefined)
+        this.normalLight('Adaptive Lighting switched on')
       } else {
         this.log.debug('[%s] ignoring an Adaptive Lighting step while in %s', this.label, this.mode)
       }
@@ -287,7 +293,7 @@ export class LightAccessory {
     this.lastSentMireds = mireds
     this.showMireds(mireds)
     this.log.debug('[%s] Adaptive Lighting %s K', this.label, miredToKelvin(mireds))
-    void this.send(this.solidPatch(kelvinToRgb(miredToKelvin(mireds))), 'set colour temperature').catch(() => undefined)
+    this.send(this.solidPatch(kelvinToRgb(miredToKelvin(mireds))))
   }
 
   updateFromState(state: WledState): void {
@@ -299,6 +305,8 @@ export class LightAccessory {
       this.setMode('effect')
       return
     }
+    // A preset was just picked and WLED has not loaded it yet: this Solid is the state before it
+    if (this.mode === 'effect' && Date.now() - this.lastChoiceAt < PRESET_CONFIRM_MS) return
     const color = primaryColor(state)
     const foreign = color && (!this.lastSent || rgbDistance(color, this.lastSent) > FOREIGN_COLOR_THRESHOLD)
     if (this.mode === 'effect' || foreign) {

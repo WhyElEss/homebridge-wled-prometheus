@@ -62,22 +62,81 @@ export function parsePresets(raw: unknown): WledPreset[] {
     .filter(p => Number.isInteger(p.id) && p.id > 0)
 }
 
+/** A partial WLED /json/state body. */
+export type Patch = Record<string, unknown>
+
+/**
+ * Folds a newer command into one still waiting to be sent, so only the latest wish goes out:
+ * later keys win; segments are merged by id; a preset (`ps`) drops a waiting segment change
+ * and a segment change drops a waiting preset, because each replaces what the other shows.
+ */
+export function mergePatch(older: Patch, newer: Patch): Patch {
+  const out: Patch = { ...older, ...newer }
+  if ('ps' in newer) delete out.seg
+  if ('seg' in newer) {
+    delete out.ps
+    const merged = new Map<unknown, Record<string, unknown>>()
+    const add = (list: unknown): void => {
+      if (!Array.isArray(list)) return
+      for (const s of list as Record<string, unknown>[]) merged.set(s.id ?? 0, { ...merged.get(s.id ?? 0), ...s })
+    }
+    if (!('ps' in newer)) add(older.seg)
+    add(newer.seg)
+    out.seg = [...merged.values()]
+  }
+  return out
+}
+
+/** The state WLED will show once `patch` is applied, as far as it can be told without asking (not for presets). */
+export function predictState(state: WledState, patch: Patch): WledState {
+  const next: WledState = { ...state, seg: state.seg.map(s => ({ ...s })) }
+  if (typeof patch.on === 'boolean') next.on = patch.on
+  if (typeof patch.bri === 'number') next.bri = patch.bri
+  if (Array.isArray(patch.seg)) {
+    next.ps = -1
+    for (const p of patch.seg as Record<string, unknown>[]) {
+      const seg = next.seg.find(s => s.id === (p.id ?? 0))
+      if (!seg) continue
+      if (typeof p.fx === 'number') seg.fx = p.fx
+      if (Array.isArray(p.col)) seg.col = p.col as number[][]
+    }
+  }
+  return next
+}
+
 const HTTP_TIMEOUT_MS = 4000
 const RECONNECT_MIN_MS = 2000
 const RECONNECT_MAX_MS = 60000
+/** WLED loads a preset asynchronously after answering; read the state again this long after. */
+const PRESET_SETTLE_MS = 500
+/** While the WebSocket is up, check this often that the device still answers (WLED sends nothing when idle). */
+const HEALTH_CHECK_MS = 60_000
 
 /**
  * Talks to one WLED device: JSON API over HTTP for commands and a WebSocket (/ws) for live state.
  * While the WebSocket is down the state is polled over HTTP.
- * Emits 'state' (WledState) on every change.
+ *
+ * Commands go through a queue with one request in flight: a command issued while another is on its
+ * way is merged into the next one (see mergePatch), so WLED gets them in order and a slider drag
+ * ends on its last value. States that arrive while commands are queued are dropped (they predate
+ * the commands) and the state is read again once the queue is empty.
+ *
+ * Emits 'state' (WledState) on every change, 'connected' when the WebSocket (re)opens.
  */
 export class WledClient extends EventEmitter {
   state?: WledState
+  /** false after a failed request, true after a successful one or an open WebSocket; undefined before the first contact. */
+  online?: boolean
   private ws?: WebSocket
   private reconnectDelay = RECONNECT_MIN_MS
   private reconnectTimer?: NodeJS.Timeout
   private pollTimer?: NodeJS.Timeout
+  private healthTimer?: NodeJS.Timeout
+  private settleTimer?: NodeJS.Timeout
   private stopped = false
+  private pending?: Patch
+  private inFlight = false
+  private readAgain = false
 
   constructor(
     readonly host: string,
@@ -92,31 +151,79 @@ export class WledClient extends EventEmitter {
     return `http://${this.host}`
   }
 
+  /** True while a command is waiting or on its way. */
+  get busy(): boolean {
+    return this.inFlight || this.pending !== undefined
+  }
+
   start(): void {
     this.stopped = false
     void this.refresh()
     this.connect()
+    this.healthTimer = setInterval(() => {
+      if (this.ws?.readyState === WebSocket.OPEN) void this.checkHealth()
+    }, HEALTH_CHECK_MS)
   }
 
   stop(): void {
     this.stopped = true
     clearTimeout(this.reconnectTimer)
+    clearTimeout(this.settleTimer)
     clearInterval(this.pollTimer)
+    clearInterval(this.healthTimer)
     this.pollTimer = undefined
     this.ws?.close()
   }
 
-  /** Sends a partial state; WLED answers with the full new state ("v": true). */
-  async setState(patch: Record<string, unknown>): Promise<void> {
-    this.log.debug('[%s] -> %s', this.label, JSON.stringify(patch))
-    const res = await fetch(`${this.base}/json/state`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...patch, v: true }),
-      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-    })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    this.applyState(await res.json())
+  /**
+   * Queues a partial state and returns at once. The expected state (on, bri, Solid colour; a preset
+   * only once the device reports it) is emitted right away; failures are logged and followed by a fresh read.
+   */
+  send(patch: Patch): void {
+    this.pending = this.pending ? mergePatch(this.pending, patch) : { ...patch }
+    if (this.state) this.setState(predictState(this.state, patch))
+    void this.drain()
+  }
+
+  private async drain(): Promise<void> {
+    if (this.inFlight) return
+    this.inFlight = true
+    try {
+      while (this.pending && !this.stopped) {
+        const patch = this.pending
+        this.pending = undefined
+        this.log.debug('[%s] -> %s', this.label, JSON.stringify(patch))
+        try {
+          const res = await fetch(`${this.base}/json/state`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...patch, v: true }),
+            signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+          })
+          if (!res.ok) throw new Error(`HTTP ${res.status}`)
+          const reply: unknown = await res.json()
+          this.online = true
+          if ('ps' in patch) {
+            // The reply shows the state before the preset was loaded
+            this.readAgain = true
+          } else if (!this.pending) {
+            const state = parseState(reply)
+            if (state) this.setState(state)
+          }
+        } catch (err) {
+          this.online = false
+          this.readAgain = true
+          this.log.warn('[%s] could not send %s: %s', this.label, JSON.stringify(patch), (err as Error).message)
+        }
+      }
+    } finally {
+      this.inFlight = false
+    }
+    if (this.readAgain && !this.stopped) {
+      this.readAgain = false
+      clearTimeout(this.settleTimer)
+      this.settleTimer = setTimeout(() => void this.refresh(), PRESET_SETTLE_MS)
+    }
   }
 
   async getPresets(): Promise<WledPreset[]> {
@@ -125,19 +232,40 @@ export class WledClient extends EventEmitter {
     return parsePresets(await res.json())
   }
 
-  async refresh(): Promise<void> {
+  /** Reads the state over HTTP; returns false when the device did not answer. */
+  async refresh(): Promise<boolean> {
     try {
       const res = await fetch(`${this.base}/json/state`, { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      this.applyState(await res.json())
+      const raw: unknown = await res.json()
+      this.online = true
+      this.receive(raw)
+      return true
     } catch (err) {
+      this.online = false
       this.log.debug('[%s] state poll failed: %s', this.label, (err as Error).message)
+      return false
     }
   }
 
-  private applyState(raw: unknown): void {
+  /** The WebSocket can stay "open" after the device vanished; an HTTP read tells. */
+  private async checkHealth(): Promise<void> {
+    if (await this.refresh()) return
+    this.log.warn('[%s] not answering; reconnecting', this.label)
+    this.ws?.close()
+  }
+
+  /** A state from the device (WebSocket or poll). Dropped while commands are queued: it predates them. */
+  private receive(raw: unknown): void {
+    if (this.busy) {
+      this.readAgain = true
+      return
+    }
     const state = parseState(raw)
-    if (!state) return
+    if (state) this.setState(state)
+  }
+
+  private setState(state: WledState): void {
     const changed = JSON.stringify(state) !== JSON.stringify(this.state)
     this.state = state
     if (changed) this.emit('state', state)
@@ -150,21 +278,24 @@ export class WledClient extends EventEmitter {
       ws = new WebSocket(`ws://${this.host}/ws`)
     } catch (err) {
       this.log.debug('[%s] WebSocket error: %s', this.label, (err as Error).message)
+      this.startPolling()
       this.scheduleReconnect()
       return
     }
     this.ws = ws
     ws.addEventListener('open', () => {
       this.log.debug('[%s] WebSocket connected', this.label)
+      this.online = true
       this.reconnectDelay = RECONNECT_MIN_MS
       clearInterval(this.pollTimer)
       this.pollTimer = undefined
+      this.emit('connected')
     })
     ws.addEventListener('message', (ev) => {
       if (typeof ev.data !== 'string') return
       try {
         const msg = JSON.parse(ev.data) as { state?: unknown }
-        if (msg.state) this.applyState(msg.state)
+        if (msg.state) this.receive(msg.state)
       } catch {
         // WLED also sends non-JSON frames (e.g. live LED data); ignore them
       }
