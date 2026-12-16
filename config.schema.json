@@ -37,10 +37,10 @@
             "modesPublish": {
               "title": "Publish Modes as",
               "type": "string",
-              "default": "bridged",
+              "default": "external",
               "oneOf": [
-                { "title": "Bridged (like homebridge-simpler-wled)", "enum": ["bridged"] },
-                { "title": "External accessory (added separately in Home)", "enum": ["external"] }
+                { "title": "External accessory (added separately in Home, recommended)", "enum": ["external"] },
+                { "title": "Bridged (like homebridge-simpler-wled)", "enum": ["bridged"] }
               ]
             },
             "pollSeconds": { "title": "Poll interval while the WebSocket is down, s", "type": "integer", "default": 10, "minimum": 2 }

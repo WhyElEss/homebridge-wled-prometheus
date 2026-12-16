@@ -12,7 +12,7 @@ export interface DeviceConfig {
   adaptiveLighting?: boolean
   modesName?: string
   solidName?: string
-  /** 'bridged' (default) or 'external' (own pairing code, as HomeKit officially expects for TVs). */
+  /** 'external' (default: own accessory in Home, as HomeKit expects for TVs) or 'bridged'. */
   modesPublish?: 'bridged' | 'external'
   pollSeconds?: number
 }
@@ -81,14 +81,18 @@ export class PrometheusPlatform implements DynamicPlatformPlugin {
     if (l.isNew) this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [l.acc])
 
     // Modes TV
-    const external = dev.modesPublish === 'external'
+    const external = dev.modesPublish !== 'bridged'
     const modesUuid = uuid.generate(`wled-prometheus:${dev.host}:modes${external ? ':external' : ''}`)
     const m = external
       ? { acc: new this.api.platformAccessory(modesName, modesUuid, Categories.TELEVISION), isNew: true }
       : this.getOrCreate(modesName, modesUuid, Categories.TELEVISION, used)
     const modes = new ModesAccessory(this.api, this.log, m.acc, client, modesName, {
-      onSolid: () => light.sendSolid(),
-      onPreset: (_id, name) => light.disableAdaptiveLighting(`preset ${name}`),
+      onSolid: async () => { light.cancelDefaultSolid(); await light.sendSolid() },
+      onPowerOn: () => light.powerOn(),
+      onPreset: (_id, name) => {
+        light.cancelDefaultSolid()
+        light.disableAdaptiveLighting(`preset ${name}`)
+      },
     })
 
     let devicePresets: WledPreset[] | undefined

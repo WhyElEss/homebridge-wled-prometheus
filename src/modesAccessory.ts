@@ -6,6 +6,8 @@ import type { WledClient, WledState } from './wled.js'
 export interface ModesHandlers {
   /** Called when "Solid" is picked. */
   onSolid: () => Promise<void>
+  /** Called when the TV is switched on (defaults to Solid). */
+  onPowerOn: () => void
   /** Called when a preset is picked, before it is sent to WLED. */
   onPreset: (id: number, name: string) => void
 }
@@ -74,12 +76,19 @@ export class ModesAccessory {
         .setCharacteristic(C.InputSourceType, C.InputSourceType.OTHER)
         .setCharacteristic(C.CurrentVisibilityState, C.CurrentVisibilityState.SHOWN)
     }
+    // Home shows inputs in DisplayOrder: Solid first, then presets in config order
+    const order = this.api.hap.encode(1, inputs.map(i => this.api.hap.writeUInt32(i.id)))
+    this.service.setCharacteristic(C.DisplayOrder, order.toString('base64'))
     this.inputs = inputs
     this.log.debug('[%s] inputs: %s', this.label, inputs.map(i => `${i.id}=${i.name}`).join(', '))
   }
 
   private async setActive(v: CharacteristicValue): Promise<void> {
     const on = v === this.api.hap.Characteristic.Active.ACTIVE
+    if (on) {
+      this.handlers.onPowerOn()
+      return
+    }
     try {
       await this.client.setState({ on })
     } catch (err) {
@@ -90,7 +99,10 @@ export class ModesAccessory {
 
   private async setInput(id: number): Promise<void> {
     const input = this.inputs.find(i => i.id === id)
-    if (!input) return
+    if (!input) {
+      this.log.warn('[%s] Home asked for unknown input %s (known: %s)', this.label, id, this.inputs.map(i => i.id).join(', '))
+      return
+    }
     this.current = id
     this.log.info('[%s] mode: %s', this.label, input.name)
     if (id === SOLID_INPUT_ID) {

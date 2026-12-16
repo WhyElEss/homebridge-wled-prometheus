@@ -1,7 +1,7 @@
 {
   "name": "homebridge-wled-prometheus",
   "displayName": "Homebridge WLED Prometheus",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "WLED for Apple Home: a lamp with Adaptive Lighting and a TV-style mode picker (Solid + WLED presets).",
   "license": "MIT",
   "type": "module",
