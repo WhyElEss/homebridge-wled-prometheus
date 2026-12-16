@@ -84,7 +84,6 @@ export class ModesAccessory {
       }
       svc
         .setCharacteristic(C.Identifier, input.id)
-        .setCharacteristic(C.Name, input.name)
         .setCharacteristic(C.ConfiguredName, input.name)
         .setCharacteristic(C.IsConfigured, C.IsConfigured.CONFIGURED)
         .setCharacteristic(C.InputSourceType, C.InputSourceType.APPLICATION)
@@ -92,7 +91,7 @@ export class ModesAccessory {
     }
     // Home shows inputs in DisplayOrder: Solid first, then presets in config order
     const order = this.api.hap.encode(1, inputs.map(i => this.api.hap.writeUInt32(i.id)))
-    this.service.setCharacteristic(C.DisplayOrder, order.toString('base64'))
+    this.service.updateCharacteristic(C.DisplayOrder, order.toString('base64'))
     this.inputs = inputs
     this.log.debug('[%s] inputs: %s', this.label, inputs.map(i => `${i.id}=${i.name}`).join(', '))
   }
