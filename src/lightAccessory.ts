@@ -51,6 +51,8 @@ export class LightAccessory {
     private readonly client: WledClient,
     private readonly label: string,
     adaptiveLighting: boolean,
+    /** Brightness (%) for a power-on that brought no brightness of its own. */
+    private readonly powerOnBrightness = 50,
   ) {
     const { Service: S, Characteristic: C } = api.hap
 
@@ -144,10 +146,10 @@ export class LightAccessory {
     return { seg: [{ id: this.client.state?.mainseg ?? 0, fx: 0, col: [rgb] }] }
   }
 
-  /** Brightness for a power-on: the one given in the same gesture, else 100 %. */
+  /** Brightness for a power-on: the one given in the same gesture, else powerOnBrightness. */
   private powerOnBri(): number {
     const given = this.lastBrightness !== undefined && Date.now() - this.lastBrightnessAt < POWER_ON_DELAY_MS * 2
-    return given ? hkToBri(this.lastBrightness!) : 255
+    return hkToBri(given ? this.lastBrightness! : this.powerOnBrightness)
   }
 
   private showMireds(mireds: number): void {
@@ -158,17 +160,24 @@ export class LightAccessory {
     this.service.updateCharacteristic(this.C.Saturation, saturation)
   }
 
-  /** Normal light: Solid in the current colour temperature, on, at 100 % unless a brightness was given. */
+  /**
+   * Normal light: Solid in the current colour temperature, on.
+   * Brightness changes only when the screen was off (power-on brightness); otherwise it is kept.
+   */
   async normalLight(reason: string): Promise<void> {
     this.cancelPowerOn()
     this.colorChosenWhileOff = false
     this.setMode('normal')
     this.lastSentMireds = this.mireds
     this.showMireds(this.mireds)
-    const bri = this.powerOnBri()
-    this.service.updateCharacteristic(this.C.Brightness, briToHk(bri))
+    const wasOn = this.client.state?.on ?? false
+    const patch: Record<string, unknown> = { on: true, ...this.solidPatch(kelvinToRgb(miredToKelvin(this.mireds))) }
+    if (!wasOn) {
+      patch.bri = this.powerOnBri()
+      this.service.updateCharacteristic(this.C.Brightness, briToHk(patch.bri as number))
+    }
     this.log.info('[%s] normal light (%s), %s K', this.label, reason, miredToKelvin(this.mireds))
-    await this.send({ on: true, bri, ...this.solidPatch(kelvinToRgb(miredToKelvin(this.mireds))) }, 'switch to normal light')
+    await this.send(patch, 'switch to normal light')
   }
 
   /**

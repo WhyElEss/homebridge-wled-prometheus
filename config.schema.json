@@ -32,6 +32,7 @@
               }
             },
             "adaptiveLighting": { "title": "Adaptive Lighting", "type": "boolean", "default": true },
+            "powerOnBrightness": { "title": "Power-on brightness, % (when the gesture gives none)", "type": "integer", "default": 50, "minimum": 1, "maximum": 100 },
             "modesName": { "title": "Modes accessory name (default: <Name> Modes)", "type": "string" },
             "solidName": { "title": "Name of the Solid input", "type": "string", "default": "Solid" },
             "modesPublish": {

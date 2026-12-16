@@ -15,6 +15,8 @@ export interface DeviceConfig {
   /** 'bridged' (default, like homebridge-govee-direct) or 'external' (own accessory in Home). */
   modesPublish?: 'bridged' | 'external'
   pollSeconds?: number
+  /** Brightness (%) for a power-on without a brightness of its own. Default 50. */
+  powerOnBrightness?: number
 }
 
 const PRESET_RETRY_MS = 60_000
@@ -77,7 +79,8 @@ export class PrometheusPlatform implements DynamicPlatformPlugin {
 
     // Light (always bridged, so Adaptive Lighting state is cached with it)
     const l = this.getOrCreate(lightName, uuid.generate(`wled-prometheus:${dev.host}:light`), Categories.LIGHTBULB, used)
-    const light = new LightAccessory(this.api, this.log, l.acc, client, lightName, dev.adaptiveLighting !== false)
+    const light = new LightAccessory(this.api, this.log, l.acc, client, lightName, dev.adaptiveLighting !== false,
+      Math.min(100, Math.max(1, dev.powerOnBrightness ?? 50)))
     if (l.isNew) this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [l.acc])
 
     // Modes TV
