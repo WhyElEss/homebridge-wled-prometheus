@@ -1,0 +1,52 @@
+{
+  "pluginAlias": "WledPrometheus",
+  "pluginType": "platform",
+  "singular": true,
+  "headerDisplay": "Each WLED device becomes a lamp (with Adaptive Lighting) and a TV-style Modes accessory whose inputs are Solid and the WLED presets you list.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "title": "Platform name",
+        "type": "string",
+        "default": "WLED Prometheus",
+        "required": true
+      },
+      "devices": {
+        "title": "Devices",
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": { "title": "Name", "type": "string", "required": true, "placeholder": "Prometheus 1" },
+            "host": { "title": "IP address or host", "type": "string", "required": true, "placeholder": "192.168.1.104" },
+            "presets": {
+              "title": "Presets shown as Modes inputs (in this order)",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": { "title": "WLED preset ID", "type": "integer", "minimum": 1, "maximum": 250, "required": true },
+                  "name": { "title": "Name in Home (optional, defaults to the WLED preset name)", "type": "string" }
+                }
+              }
+            },
+            "adaptiveLighting": { "title": "Adaptive Lighting", "type": "boolean", "default": true },
+            "modesName": { "title": "Modes accessory name (default: <Name> Modes)", "type": "string" },
+            "solidName": { "title": "Name of the Solid input", "type": "string", "default": "Solid" },
+            "modesPublish": {
+              "title": "Publish Modes as",
+              "type": "string",
+              "default": "bridged",
+              "oneOf": [
+                { "title": "Bridged (like homebridge-simpler-wled)", "enum": ["bridged"] },
+                { "title": "External accessory (added separately in Home)", "enum": ["external"] }
+              ]
+            },
+            "pollSeconds": { "title": "Poll interval while the WebSocket is down, s", "type": "integer", "default": 10, "minimum": 2 }
+          }
+        }
+      }
+    }
+  }
+}

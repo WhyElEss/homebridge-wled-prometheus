@@ -1,0 +1,34 @@
+{
+  "name": "homebridge-wled-prometheus",
+  "displayName": "Homebridge WLED Prometheus",
+  "version": "0.1.0",
+  "description": "WLED for Apple Home: a lamp with Adaptive Lighting and a TV-style mode picker (Solid + WLED presets).",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/src/index.js",
+  "files": [
+    "dist",
+    "!dist/test",
+    "config.schema.json",
+    "README.md"
+  ],
+  "engines": {
+    "node": "^22.12.0 || ^24",
+    "homebridge": "^1.8.0 || ^2.0.0"
+  },
+  "keywords": [
+    "homebridge-plugin",
+    "wled",
+    "adaptive-lighting"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "homebridge": "^2.5.1",
+    "typescript": "~5.9.3"
+  }
+}

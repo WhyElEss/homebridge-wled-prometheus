@@ -1,0 +1,137 @@
+import type { API, DynamicPlatformPlugin, Logging, PlatformAccessory, PlatformConfig } from 'homebridge'
+import { LightAccessory } from './lightAccessory.js'
+import { buildInputs, type PresetConfig } from './logic.js'
+import { ModesAccessory } from './modesAccessory.js'
+import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
+import { WledClient, type WledPreset } from './wled.js'
+
+export interface DeviceConfig {
+  name: string
+  host: string
+  presets?: PresetConfig[]
+  adaptiveLighting?: boolean
+  modesName?: string
+  solidName?: string
+  /** 'bridged' (default) or 'external' (own pairing code, as HomeKit officially expects for TVs). */
+  modesPublish?: 'bridged' | 'external'
+  pollSeconds?: number
+}
+
+const PRESET_RETRY_MS = 60_000
+
+export class PrometheusPlatform implements DynamicPlatformPlugin {
+  private readonly cached = new Map<string, PlatformAccessory>()
+  private readonly clients: WledClient[] = []
+  private readonly timers: NodeJS.Timeout[] = []
+
+  constructor(
+    private readonly log: Logging,
+    private readonly config: PlatformConfig,
+    private readonly api: API,
+  ) {
+    api.on('didFinishLaunching', () => void this.setup())
+    api.on('shutdown', () => {
+      this.clients.forEach(c => c.stop())
+      this.timers.forEach(t => clearTimeout(t))
+    })
+  }
+
+  configureAccessory(accessory: PlatformAccessory): void {
+    this.cached.set(accessory.UUID, accessory)
+  }
+
+  private async setup(): Promise<void> {
+    const devices = (this.config.devices ?? []) as DeviceConfig[]
+    const used = new Set<string>()
+    for (const dev of devices) {
+      if (!dev?.host || !dev?.name) {
+        this.log.warn('Skipping a device without name or host')
+        continue
+      }
+      try {
+        await this.setupDevice(dev, used)
+      } catch (err) {
+        this.log.error('[%s] setup failed: %s', dev.name, (err as Error).message)
+      }
+    }
+    const stale = [...this.cached.values()].filter(a => !used.has(a.UUID))
+    if (stale.length) {
+      this.log.info('Removing %d unused accessories: %s', stale.length, stale.map(a => a.displayName).join(', '))
+      this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, stale)
+    }
+  }
+
+  private getOrCreate(name: string, uuid: string, category: number, used: Set<string>): { acc: PlatformAccessory, isNew: boolean } {
+    used.add(uuid)
+    const existing = this.cached.get(uuid)
+    if (existing) return { acc: existing, isNew: false }
+    return { acc: new this.api.platformAccessory(name, uuid, category), isNew: true }
+  }
+
+  private async setupDevice(dev: DeviceConfig, used: Set<string>): Promise<void> {
+    const { uuid, Categories } = this.api.hap
+    const lightName = dev.name
+    const modesName = dev.modesName || `${dev.name} Modes`
+    const client = new WledClient(dev.host, this.log, dev.name, dev.pollSeconds ?? 10)
+    this.clients.push(client)
+
+    // Light (always bridged, so Adaptive Lighting state is cached with it)
+    const l = this.getOrCreate(lightName, uuid.generate(`wled-prometheus:${dev.host}:light`), Categories.LIGHTBULB, used)
+    const light = new LightAccessory(this.api, this.log, l.acc, client, lightName, dev.adaptiveLighting !== false)
+    if (l.isNew) this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [l.acc])
+
+    // Modes TV
+    const external = dev.modesPublish === 'external'
+    const modesUuid = uuid.generate(`wled-prometheus:${dev.host}:modes${external ? ':external' : ''}`)
+    const m = external
+      ? { acc: new this.api.platformAccessory(modesName, modesUuid, Categories.TELEVISION), isNew: true }
+      : this.getOrCreate(modesName, modesUuid, Categories.TELEVISION, used)
+    const modes = new ModesAccessory(this.api, this.log, m.acc, client, modesName, {
+      onSolid: () => light.sendSolid(),
+      onPreset: (_id, name) => light.disableAdaptiveLighting(`preset ${name}`),
+    })
+
+    let devicePresets: WledPreset[] | undefined
+    try {
+      devicePresets = await client.getPresets()
+    } catch (err) {
+      this.log.warn('[%s] could not read presets (%s); retrying every minute', dev.name, (err as Error).message)
+    }
+    const applyInputs = (): void => {
+      const { inputs, missing } = buildInputs(dev.presets, devicePresets, dev.solidName || 'Solid')
+      if (missing.length) this.log.warn('[%s] presets not found on the device: %s', dev.name, missing.join(', '))
+      modes.setInputs(inputs)
+    }
+    applyInputs()
+
+    if (external) {
+      this.api.publishExternalAccessories(PLUGIN_NAME, [m.acc])
+      this.log.info('[%s] published as an external accessory: add it in the Home app with the bridge PIN', modesName)
+    } else if (m.isNew) {
+      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [m.acc])
+    } else {
+      this.api.updatePlatformAccessories([m.acc])
+    }
+
+    if (!devicePresets) {
+      const retry = async (): Promise<void> => {
+        try {
+          devicePresets = await client.getPresets()
+          applyInputs()
+          if (!external) this.api.updatePlatformAccessories([m.acc])
+          this.log.info('[%s] presets loaded', dev.name)
+        } catch {
+          this.timers.push(setTimeout(() => void retry(), PRESET_RETRY_MS))
+        }
+      }
+      this.timers.push(setTimeout(() => void retry(), PRESET_RETRY_MS))
+    }
+
+    client.on('state', (state) => {
+      light.updateFromState(state)
+      modes.updateFromState(state)
+    })
+    client.start()
+    this.log.info('[%s] ready at %s (Adaptive Lighting %s)', dev.name, dev.host, dev.adaptiveLighting !== false ? 'on' : 'off')
+  }
+}
