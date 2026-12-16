@@ -1,28 +1,48 @@
-import type { AdaptiveLightingController, API, CharacteristicValue, Logging, PlatformAccessory, Service } from 'homebridge'
+import type { API, CharacteristicValue, Logging, PlatformAccessory, Service } from 'homebridge'
 import { briToHk, hkToBri, hsToRgb, kelvinToRgb, miredToKelvin, rgbDistance, rgbToHs, type Rgb } from './color.js'
 import { isSolid } from './logic.js'
 import { MIRED_MAX, MIRED_MIN } from './settings.js'
 import { primaryColor, type WledClient, type WledState } from './wled.js'
 
-/** A colour that differs from the one we sent by more than this is treated as changed outside HomeKit. */
-const FOREIGN_COLOR_THRESHOLD = 8
-const COLOR_DEBOUNCE_MS = 150
-/** After power-on, wait this long for a preset/colour from the same scene or automation before falling back to Solid. */
-const DEFAULT_SOLID_DELAY_MS = 400
-
 /**
- * The lamp: power, brightness, colour and colour temperature, plus Adaptive Lighting.
- * Any colour or temperature from HomeKit switches the screen to Solid (WLED effect 0).
+ * Behaviour follows the owner's rules from homebridge-govee-direct (govee-device.ts):
+ * - "Normal light" is Solid in the colour temperature (Adaptive Lighting's when it is on);
+ * - power-on, the Modes "Solid" input and a redundant lamp ON go to normal light at 100 %,
+ *   unless the same gesture brought a brightness, a colour or a preset;
+ * - a colour picked on a lamp that is off is not sent; the lamp comes on in it;
+ * - Adaptive Lighting's background steps are sent only while the lamp is on in normal light,
+ *   except right after iOS (re)wrote the transition (a scene switching back to AL).
  */
+type Mode = 'normal' | 'rgb' | 'effect'
+
+/** Writes of one scene arrive as a near-simultaneous batch in no fixed order. */
+const SCENE_BATCH_GRACE_MS = 2000
+/** A controller write within this window after iOS (re)wrote the AL transition re-enables normal light. */
+const AL_ACTIVATION_WINDOW_MS = 5000
+/** After power-on, wait this long for a preset, colour or brightness from the same gesture. */
+const POWER_ON_DELAY_MS = 400
+const COLOR_DEBOUNCE_MS = 150
+/** A colour that differs from the one we sent by more than this was set outside HomeKit. */
+const FOREIGN_COLOR_THRESHOLD = 8
+
+export type PowerSource = 'lamp' | 'tv'
+
 export class LightAccessory {
   readonly service: Service
-  private readonly al?: AdaptiveLightingController
+  private mode: Mode = 'normal'
+  private mireds: number
   private hue = 0
   private sat = 0
   private lastSent?: Rgb
-  private colorTimer?: NodeJS.Timeout
-  private powerOnTimer?: NodeJS.Timeout
+  private lastSentMireds?: number
+  private colorChosenWhileOff = false
   private lastChoiceAt = 0
+  private lastBrightnessAt = 0
+  private lastBrightness?: number
+  private lastAlConfiguredAt = 0
+  private lastHeardAt = 0
+  private powerOnTimer?: NodeJS.Timeout
+  private colorTimer?: NodeJS.Timeout
 
   constructor(
     private readonly api: API,
@@ -42,21 +62,48 @@ export class LightAccessory {
     this.service = accessory.getService(S.Lightbulb) ?? accessory.addService(S.Lightbulb, label)
     this.service.setCharacteristic(C.Name, label)
 
-    this.service.getCharacteristic(C.On).onSet(v => this.setOn(v))
-    this.service.getCharacteristic(C.Brightness).onSet(v => this.setBrightness(v))
-    this.service.getCharacteristic(C.Hue).onSet((v) => { this.hue = v as number; this.queueColor() })
-    this.service.getCharacteristic(C.Saturation).onSet((v) => { this.sat = v as number; this.queueColor() })
+    this.service.getCharacteristic(C.On).onSet((v) => {
+      this.heard('On', v)
+      return this.setOn(!!v)
+    })
+    this.service.getCharacteristic(C.Brightness).onSet((v) => {
+      this.heard('Brightness', v)
+      return this.setBrightness(v as number)
+    })
+    this.service.getCharacteristic(C.Hue).onSet((v) => {
+      this.heard('Hue', v)
+      this.hue = v as number
+      this.chooseColor()
+    })
+    this.service.getCharacteristic(C.Saturation).onSet((v) => {
+      this.heard('Saturation', v)
+      this.sat = v as number
+      this.chooseColor()
+    })
+    // The AdaptiveLightingController calls this handler itself, with a `controller` context;
+    // writes from HomeKit come without it.
     this.service.getCharacteristic(C.ColorTemperature)
       .setProps({ minValue: MIRED_MIN, maxValue: MIRED_MAX })
-      .onSet(v => this.setColorTemperature(v as number))
+      .onSet((v, context) => {
+        const fromAl = typeof context === 'object' && context !== null && 'controller' in context
+        if (!fromAl) this.heard('ColorTemperature', v)
+        this.setColorTemperature(v as number, fromAl)
+      })
 
     this.hue = this.service.getCharacteristic(C.Hue).value as number
     this.sat = this.service.getCharacteristic(C.Saturation).value as number
+    this.mireds = this.service.getCharacteristic(C.ColorTemperature).value as number
 
     if (adaptiveLighting) {
-      // AUTOMATIC mode: HAP-NodeJS writes ColorTemperature every 60 s while Adaptive Lighting is on
-      this.al = new api.hap.AdaptiveLightingController(this.service)
-      accessory.configureController(this.al)
+      const al = new api.hap.AdaptiveLightingController(this.service)
+      accessory.configureController(al)
+      // AUTOMATIC mode emits no event when iOS (re)writes the transition, but the
+      // ActiveTransitionCount characteristic changes to 1: the signal that a scene
+      // or automation deliberately switched the lamp (back) to Adaptive Lighting.
+      this.service.getCharacteristic(C.CharacteristicValueActiveTransitionCount)
+        .on('change', (change) => {
+          if (change.newValue) this.lastAlConfiguredAt = Date.now()
+        })
     }
   }
 
@@ -64,102 +111,174 @@ export class LightAccessory {
     return this.api.hap.Characteristic
   }
 
+  private heard(name: string, value: CharacteristicValue): void {
+    const now = Date.now()
+    const gap = this.lastHeardAt ? now - this.lastHeardAt : 0
+    this.lastHeardAt = now
+    this.log.info('[%s] HomeKit set %s=%s (+%d ms)', this.label, name, String(value), gap)
+  }
+
   private commError(): Error {
     return new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
   }
 
-  private async setOn(v: CharacteristicValue): Promise<void> {
-    if (v) {
-      this.powerOn()
-      return
-    }
-    clearTimeout(this.powerOnTimer)
-    this.powerOnTimer = undefined
+  get currentMode(): Mode {
+    return this.mode
+  }
+
+  private setMode(mode: Mode): void {
+    this.mode = mode
+  }
+
+  private async send(patch: Record<string, unknown>, what: string): Promise<void> {
     try {
-      await this.client.setState({ on: false })
+      await this.client.setState(patch)
     } catch (err) {
-      this.log.warn('[%s] could not switch %s: %s', this.label, v ? 'on' : 'off', (err as Error).message)
+      this.log.warn('[%s] could not %s: %s', this.label, what, (err as Error).message)
       throw this.commError()
     }
   }
 
-  private async setBrightness(v: CharacteristicValue): Promise<void> {
-    try {
-      await this.client.setState({ bri: hkToBri(v as number) })
-    } catch (err) {
-      this.log.warn('[%s] could not set brightness: %s', this.label, (err as Error).message)
-      throw this.commError()
-    }
+  private solidPatch(rgb: Rgb): Record<string, unknown> {
+    this.lastSent = rgb
+    return { seg: [{ id: this.client.state?.mainseg ?? 0, fx: 0, col: [rgb] }] }
   }
 
-  /**
-   * Turning on always starts Solid (the "zero effect"), unless the same scene or automation
-   * picks a preset or a colour within DEFAULT_SOLID_DELAY_MS. Already on: nothing to do.
-   */
-  powerOn(): void {
-    if (this.client.state?.on) return
-    if (this.powerOnTimer) return
-    // A preset or colour picked just before power-on (writes can arrive in either order) wins
-    if (Date.now() - this.lastChoiceAt < DEFAULT_SOLID_DELAY_MS * 2) {
-      void this.client.setState({ on: true }).catch(err => this.log.warn('[%s] could not switch on: %s', this.label, (err as Error).message))
-      return
-    }
-    this.powerOnTimer = setTimeout(() => {
-      this.powerOnTimer = undefined
-      this.log.info('[%s] on: Solid', this.label)
-      void this.sendSolid(undefined, true)
-    }, DEFAULT_SOLID_DELAY_MS)
+  /** Brightness for a power-on: the one given in the same gesture, else 100 %. */
+  private powerOnBri(): number {
+    const given = this.lastBrightness !== undefined && Date.now() - this.lastBrightnessAt < POWER_ON_DELAY_MS * 2
+    return given ? hkToBri(this.lastBrightness!) : 255
   }
 
-  /** A preset or colour was chosen together with power-on: skip the default Solid. Returns true if one was pending. */
-  cancelDefaultSolid(): boolean {
-    this.lastChoiceAt = Date.now()
-    if (!this.powerOnTimer) return false
-    clearTimeout(this.powerOnTimer)
-    this.powerOnTimer = undefined
-    return true
-  }
-
-  /** Hue and saturation arrive as two writes; send them together. */
-  private queueColor(): void {
-    clearTimeout(this.colorTimer)
-    this.colorTimer = setTimeout(() => {
-      // Colour mode: park the temperature at its minimum, as HAP-NodeJS advises
-      this.service.updateCharacteristic(this.C.ColorTemperature, MIRED_MIN)
-      void this.sendSolid(hsToRgb(this.hue, this.sat), this.cancelDefaultSolid())
-    }, COLOR_DEBOUNCE_MS)
-  }
-
-  private async setColorTemperature(mired: number): Promise<void> {
-    // Like Govee: a colour temperature (manual or an Adaptive Lighting step) always switches to Solid.
-    // Picking a preset or changing the effect outside HomeKit turns Adaptive Lighting off first.
-    const { hue, saturation } = this.api.hap.ColorUtils.colorTemperatureToHueAndSaturation(mired)
+  private showMireds(mireds: number): void {
+    const { hue, saturation } = this.api.hap.ColorUtils.colorTemperatureToHueAndSaturation(mireds)
     this.hue = hue
     this.sat = saturation
     this.service.updateCharacteristic(this.C.Hue, hue)
     this.service.updateCharacteristic(this.C.Saturation, saturation)
-    const kelvin = miredToKelvin(mired)
-    this.log.debug('[%s] colour temperature %s K', this.label, kelvin)
-    await this.sendSolid(kelvinToRgb(kelvin), this.cancelDefaultSolid())
   }
 
-  /** Puts the screen into Solid with the given colour (or the last HomeKit colour). */
-  async sendSolid(rgb?: Rgb, turnOn = true): Promise<void> {
-    const color = rgb ?? this.lastSent ?? hsToRgb(this.hue, this.sat)
-    this.lastSent = color
-    const id = this.client.state?.mainseg ?? 0
-    try {
-      await this.client.setState({ ...(turnOn ? { on: true } : {}), seg: [{ id, fx: 0, col: [color] }] })
-    } catch (err) {
-      this.log.warn('[%s] could not set colour: %s', this.label, (err as Error).message)
-    }
+  /** Normal light: Solid in the current colour temperature, on, at 100 % unless a brightness was given. */
+  async normalLight(reason: string): Promise<void> {
+    this.cancelPowerOn()
+    this.colorChosenWhileOff = false
+    this.setMode('normal')
+    this.lastSentMireds = this.mireds
+    this.showMireds(this.mireds)
+    const bri = this.powerOnBri()
+    this.service.updateCharacteristic(this.C.Brightness, briToHk(bri))
+    this.log.info('[%s] normal light (%s), %s K', this.label, reason, miredToKelvin(this.mireds))
+    await this.send({ on: true, bri, ...this.solidPatch(kelvinToRgb(miredToKelvin(this.mireds))) }, 'switch to normal light')
   }
 
-  disableAdaptiveLighting(reason: string): void {
-    if (this.al?.isAdaptiveLightingActive()) {
-      this.al.disableAdaptiveLighting()
-      this.log.info('[%s] Adaptive Lighting off: %s', this.label, reason)
+  /**
+   * A power-on from the lamp or the Modes TV. Off -> on waits POWER_ON_DELAY_MS for a preset,
+   * colour or brightness of the same gesture, then comes on in the colour chosen while off,
+   * or in normal light.
+   */
+  powerOn(source: PowerSource): void {
+    const on = this.client.state?.on ?? false
+    if (on) {
+      const recentChoice = Date.now() - this.lastChoiceAt < SCENE_BATCH_GRACE_MS
+      if (source === 'lamp' && this.mode !== 'normal' && !recentChoice) {
+        // A scene that includes this lamp always writes On=true: that is how it pulls the lamp back to normal light
+        void this.normalLight('lamp ON while in ' + this.mode).catch(() => undefined)
+      } else if (source === 'lamp' && !recentChoice) {
+        void this.send({ on: true }, 'switch on').catch(() => undefined)
+      }
+      // A redundant Active from the TV must never undo a just-selected preset
+      return
     }
+    if (this.powerOnTimer) return
+    if (Date.now() - this.lastChoiceAt < POWER_ON_DELAY_MS * 2 && this.mode === 'effect') return // preset already sent with on:true
+    this.powerOnTimer = setTimeout(() => {
+      this.powerOnTimer = undefined
+      if (this.colorChosenWhileOff) {
+        this.colorChosenWhileOff = false
+        const bri = this.powerOnBri()
+        this.log.info('[%s] on in the colour chosen while off', this.label)
+        void this.send({ on: true, bri, ...this.solidPatch(hsToRgb(this.hue, this.sat)) }, 'switch on').catch(() => undefined)
+        return
+      }
+      void this.normalLight('power on').catch(() => undefined)
+    }, POWER_ON_DELAY_MS)
+  }
+
+  private cancelPowerOn(): void {
+    clearTimeout(this.powerOnTimer)
+    this.powerOnTimer = undefined
+  }
+
+  /** A preset was picked on the Modes TV. */
+  presetChosen(): void {
+    this.cancelPowerOn()
+    this.colorChosenWhileOff = false
+    this.lastChoiceAt = Date.now()
+    this.setMode('effect')
+  }
+
+  private async setOn(on: boolean): Promise<void> {
+    if (on) {
+      this.powerOn('lamp')
+      return
+    }
+    this.cancelPowerOn()
+    await this.send({ on: false }, 'switch off')
+  }
+
+  private async setBrightness(v: number): Promise<void> {
+    this.lastBrightness = v
+    this.lastBrightnessAt = Date.now()
+    if (this.powerOnTimer) return // goes out with the power-on
+    if (!(this.client.state?.on ?? false)) return // HomeKit sends On with it when it means to light the lamp
+    await this.send({ bri: hkToBri(v) }, 'set brightness')
+  }
+
+  /** Hue and saturation arrive as two writes; handle them together. */
+  private chooseColor(): void {
+    this.lastChoiceAt = Date.now()
+    this.setMode('rgb')
+    clearTimeout(this.colorTimer)
+    this.colorTimer = setTimeout(() => {
+      // Colour mode: park the temperature at its minimum, as HAP-NodeJS advises
+      this.service.updateCharacteristic(this.C.ColorTemperature, MIRED_MIN)
+      if (!(this.client.state?.on ?? false) || this.powerOnTimer) {
+        // Do not wake a lamp that is off; it comes on in this colour
+        this.colorChosenWhileOff = true
+        return
+      }
+      void this.send(this.solidPatch(hsToRgb(this.hue, this.sat)), 'set colour').catch(() => undefined)
+    }, COLOR_DEBOUNCE_MS)
+  }
+
+  private setColorTemperature(mireds: number, fromAl: boolean): void {
+    this.mireds = mireds
+    const on = this.client.state?.on ?? false
+    if (!fromAl) {
+      // Deliberate (slider, scene, Siri): normal light from now on, even out of a preset
+      this.lastChoiceAt = Date.now()
+      this.colorChosenWhileOff = false
+      this.setMode('normal')
+      this.showMireds(mireds)
+      if (!on || this.powerOnTimer) return
+      this.lastSentMireds = mireds
+      void this.send(this.solidPatch(kelvinToRgb(miredToKelvin(mireds))), 'set colour temperature').catch(() => undefined)
+      return
+    }
+    if (!on) return
+    if (this.mode !== 'normal' || (this.client.state && !isSolid(this.client.state))) {
+      if (Date.now() - this.lastAlConfiguredAt < AL_ACTIVATION_WINDOW_MS) {
+        void this.normalLight('Adaptive Lighting switched on').catch(() => undefined)
+      } else {
+        this.log.debug('[%s] ignoring an Adaptive Lighting step while in %s', this.label, this.mode)
+      }
+      return
+    }
+    if (mireds === this.lastSentMireds) return
+    this.lastSentMireds = mireds
+    this.showMireds(mireds)
+    this.log.debug('[%s] Adaptive Lighting %s K', this.label, miredToKelvin(mireds))
+    void this.send(this.solidPatch(kelvinToRgb(miredToKelvin(mireds))), 'set colour temperature').catch(() => undefined)
   }
 
   updateFromState(state: WledState): void {
@@ -168,20 +287,22 @@ export class LightAccessory {
     if (state.bri > 0) this.service.updateCharacteristic(C.Brightness, briToHk(state.bri))
 
     if (!isSolid(state)) {
-      this.disableAdaptiveLighting('an effect was started')
+      this.setMode('effect')
       return
     }
     const color = primaryColor(state)
-    if (!color) return
-    const foreign = !this.lastSent || rgbDistance(color, this.lastSent) > FOREIGN_COLOR_THRESHOLD
-    if (!foreign) return
-    if (this.lastSent) this.disableAdaptiveLighting('colour changed outside HomeKit')
-    if (this.al?.isAdaptiveLightingActive()) return
-    const { hue, sat } = rgbToHs(color)
-    this.hue = hue
-    this.sat = sat
-    this.lastSent = color
-    this.service.updateCharacteristic(C.Hue, hue)
-    this.service.updateCharacteristic(C.Saturation, sat)
+    const foreign = color && (!this.lastSent || rgbDistance(color, this.lastSent) > FOREIGN_COLOR_THRESHOLD)
+    if (this.mode === 'effect' || foreign) {
+      // Solid set outside HomeKit (WLED page, a WLED preset with effect 0)
+      this.setMode('rgb')
+    }
+    if (foreign && color && this.mode === 'rgb') {
+      const { hue, sat } = rgbToHs(color)
+      this.hue = hue
+      this.sat = sat
+      this.lastSent = color
+      this.service.updateCharacteristic(C.Hue, hue)
+      this.service.updateCharacteristic(C.Saturation, sat)
+    }
   }
 }

@@ -9,7 +9,7 @@ export interface ModesHandlers {
   /** Called when the TV is switched on (defaults to Solid). */
   onPowerOn: () => void
   /** Called when a preset is picked, before it is sent to WLED. */
-  onPreset: (id: number, name: string) => void
+  onPreset: () => void
 }
 
 const subtypeFor = (id: number): string => `input-${id}`
@@ -38,11 +38,25 @@ export class ModesAccessory {
       .setCharacteristic(C.SerialNumber, `${client.host}-modes`)
 
     this.service = accessory.getService(S.Television) ?? accessory.addService(S.Television, label)
-    this.service
-      .setCharacteristic(C.ConfiguredName, label)
-      .setCharacteristic(C.SleepDiscoveryMode, C.SleepDiscoveryMode.ALWAYS_DISCOVERABLE)
-    this.service.getCharacteristic(C.Active).onSet(v => this.setActive(v))
-    this.service.getCharacteristic(C.ActiveIdentifier).onSet(v => this.setInput(v as number))
+    // Inside a bridge Home takes the tile from the primary service (as homebridge-govee-direct does)
+    this.service.setPrimaryService(true)
+    // Only when empty, so a rename in the Home app survives restarts
+    if (!this.service.getCharacteristic(C.ConfiguredName).value) {
+      this.service.setCharacteristic(C.ConfiguredName, label)
+    }
+    this.service.setCharacteristic(C.SleepDiscoveryMode, C.SleepDiscoveryMode.ALWAYS_DISCOVERABLE)
+    this.service.getCharacteristic(C.Active)
+      .onGet(() => (this.client.state?.on ? C.Active.ACTIVE : C.Active.INACTIVE))
+      .onSet((v) => {
+        this.log.info('[%s] HomeKit set Active %s', this.label, v)
+        return this.setActive(v)
+      })
+    this.service.getCharacteristic(C.ActiveIdentifier)
+      .onGet(() => this.current ?? SOLID_INPUT_ID)
+      .onSet((v) => {
+        this.log.info('[%s] HomeKit set ActiveIdentifier %s', this.label, v)
+        return this.setInput(v as number)
+      })
     this.service.getCharacteristic(C.RemoteKey).onSet(() => undefined)
   }
 
@@ -73,7 +87,7 @@ export class ModesAccessory {
         .setCharacteristic(C.Name, input.name)
         .setCharacteristic(C.ConfiguredName, input.name)
         .setCharacteristic(C.IsConfigured, C.IsConfigured.CONFIGURED)
-        .setCharacteristic(C.InputSourceType, C.InputSourceType.OTHER)
+        .setCharacteristic(C.InputSourceType, C.InputSourceType.APPLICATION)
         .setCharacteristic(C.CurrentVisibilityState, C.CurrentVisibilityState.SHOWN)
     }
     // Home shows inputs in DisplayOrder: Solid first, then presets in config order
@@ -109,7 +123,7 @@ export class ModesAccessory {
       await this.handlers.onSolid()
       return
     }
-    this.handlers.onPreset(id, input.name)
+    this.handlers.onPreset()
     try {
       await this.client.setState({ on: true, ps: id })
     } catch (err) {
@@ -121,8 +135,9 @@ export class ModesAccessory {
   updateFromState(state: WledState): void {
     const C = this.api.hap.Characteristic
     this.service.updateCharacteristic(C.Active, state.on ? C.Active.ACTIVE : C.Active.INACTIVE)
-    const id = activeInputFor(state, this.inputs.map(i => i.id))
-    if (id !== undefined && id !== this.current) {
+    // Like govee-direct: an effect that has no input shows as Solid ("Normal Light")
+    const id = activeInputFor(state, this.inputs.map(i => i.id)) ?? SOLID_INPUT_ID
+    if (id !== this.current) {
       this.current = id
       this.service.updateCharacteristic(C.ActiveIdentifier, id)
     }
