@@ -24,11 +24,17 @@ test('buildInputs without device list keeps every configured preset', () => {
 })
 
 test('activeInputFor', () => {
-  const ids = [SOLID_INPUT_ID, 6, 7]
-  assert.equal(activeInputFor(state(6, 222), ids), 6)
-  assert.equal(activeInputFor(state(-1, 0), ids), SOLID_INPUT_ID)
-  assert.equal(activeInputFor(state(2, 0), ids), SOLID_INPUT_ID) // preset not in list but Solid
-  assert.equal(activeInputFor(state(-1, 43), ids), undefined)
+  const inputs = [{ id: SOLID_INPUT_ID, name: 'Solid' }, { id: 6, name: 'Prometheus', fx: 222 }, { id: 7, name: 'Rain', fx: 43 }]
+  assert.equal(activeInputFor(state(6, 222), inputs), 6)
+  assert.equal(activeInputFor(state(-1, 0), inputs), SOLID_INPUT_ID)
+  assert.equal(activeInputFor(state(2, 0), inputs), SOLID_INPUT_ID) // preset not in list but Solid
+  assert.equal(activeInputFor(state(-1, 53), inputs), undefined) // an effect no input runs
+  // WLED forgot the preset ID (any change clears it): the input whose preset runs this effect
+  assert.equal(activeInputFor(state(-1, 222), inputs), 6)
+  // Two inputs with the same effect: only the last confirmed one can tell them apart
+  const twins = [...inputs, { id: 8, name: 'Rain 2', fx: 43 }]
+  assert.equal(activeInputFor(state(-1, 43), twins), undefined)
+  assert.equal(activeInputFor(state(-1, 43), twins, { id: 8, fx: 43 }), 8)
 })
 
 test('parseState and parsePresets', () => {
@@ -36,8 +42,12 @@ test('parseState and parsePresets', () => {
   assert.equal(s?.mainseg, 1)
   assert.equal(s?.seg[1].fx, 0)
   assert.equal(parseState({ foo: 1 }), undefined)
-  assert.deepEqual(parsePresets({ 0: {}, 6: { n: 'Prometheus' }, 9: { n: 'First Boot' } }), [
-    { id: 6, name: 'Prometheus' },
+  assert.deepEqual(parsePresets({
+    0: {},
+    6: { n: 'Prometheus', mainseg: 0, seg: [{ id: 0, fx: 222 }, { stop: 0 }] },
+    9: { n: 'First Boot', playlist: { ps: [1] } },
+  }), [
+    { id: 6, name: 'Prometheus', fx: 222 },
     { id: 9, name: 'First Boot' },
   ])
 })

@@ -1,4 +1,5 @@
 import type { API, DynamicPlatformPlugin, Logging, PlatformAccessory, PlatformConfig } from 'homebridge'
+import { WledDevice } from './device.js'
 import { LightAccessory } from './lightAccessory.js'
 import { buildInputs, type PresetConfig } from './logic.js'
 import { ModesAccessory } from './modesAccessory.js'
@@ -70,6 +71,20 @@ export class PrometheusPlatform implements DynamicPlatformPlugin {
     return { acc: new this.api.platformAccessory(name, uuid, category), isNew: true }
   }
 
+  /** Values HomeKit holds for the lamp from the accessory cache (defaults for a new accessory). */
+  private cachedLook(acc: PlatformAccessory): { brightness: number, mireds: number, hue: number, sat: number } {
+    const { Service: S, Characteristic: C } = this.api.hap
+    const bulb = acc.getService(S.Lightbulb)
+    const num = (v: unknown, fallback: number): number => (typeof v === 'number' ? v : fallback)
+    if (!bulb) return { brightness: 100, mireds: 250, hue: 0, sat: 0 }
+    return {
+      brightness: num(bulb.getCharacteristic(C.Brightness).value, 100),
+      mireds: num(bulb.getCharacteristic(C.ColorTemperature).value, 250),
+      hue: num(bulb.getCharacteristic(C.Hue).value, 0),
+      sat: num(bulb.getCharacteristic(C.Saturation).value, 0),
+    }
+  }
+
   private async setupDevice(dev: DeviceConfig, used: Set<string>): Promise<void> {
     const { uuid, Categories } = this.api.hap
     const lightName = dev.name
@@ -79,8 +94,9 @@ export class PrometheusPlatform implements DynamicPlatformPlugin {
 
     // Light (always bridged, so Adaptive Lighting state is cached with it)
     const l = this.getOrCreate(lightName, uuid.generate(`wled-prometheus:${dev.host}:light`), Categories.LIGHTBULB, used)
-    const light = new LightAccessory(this.api, this.log, l.acc, client, lightName, dev.adaptiveLighting !== false,
-      Math.min(100, Math.max(1, dev.powerOnBrightness ?? 50)))
+    const device = new WledDevice(client, this.log, dev.name, Math.min(100, Math.max(1, dev.powerOnBrightness ?? 50)),
+      this.cachedLook(l.acc))
+    new LightAccessory(this.api, l.acc, device, dev.host, dev.adaptiveLighting !== false)
     if (l.isNew) this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [l.acc])
 
     // Modes TV
@@ -89,12 +105,6 @@ export class PrometheusPlatform implements DynamicPlatformPlugin {
     const m = external
       ? { acc: new this.api.platformAccessory(modesName, modesUuid, Categories.TELEVISION), isNew: true }
       : this.getOrCreate(modesName, modesUuid, Categories.TELEVISION, used)
-    const modes = new ModesAccessory(this.api, this.log, m.acc, client, modesName, {
-      onSolid: () => light.normalLight('Solid input'),
-      onPowerOn: () => light.powerOn('tv'),
-      onPowerOff: () => light.powerOff(),
-      onPreset: () => light.presetChosen(),
-    })
 
     let devicePresets: WledPreset[] | undefined
     let presetsReadAt = 0
@@ -106,7 +116,7 @@ export class PrometheusPlatform implements DynamicPlatformPlugin {
       if (key === shownInputs) return false
       shownInputs = key
       if (missing.length) this.log.warn('[%s] presets not found on the device: %s', dev.name, missing.join(', '))
-      modes.setInputs(inputs)
+      device.setInputs(inputs)
       return true
     }
     const readPresets = async (): Promise<boolean> => {
@@ -122,6 +132,8 @@ export class PrometheusPlatform implements DynamicPlatformPlugin {
 
     if (!await readPresets()) this.log.warn('[%s] could not read presets; retrying every minute', dev.name)
     applyInputs()
+    // Built after the inputs are known, so cached input services are kept rather than rebuilt
+    new ModesAccessory(this.api, m.acc, device, dev.host, modesName)
 
     if (external) {
       this.api.publishExternalAccessories(PLUGIN_NAME, [m.acc])
@@ -152,10 +164,6 @@ export class PrometheusPlatform implements DynamicPlatformPlugin {
       if (Date.now() - presetsReadAt > PRESET_RETRY_MS) void refreshInputs()
     })
 
-    client.on('state', (state) => {
-      light.updateFromState(state)
-      modes.updateFromState(state)
-    })
     client.start()
     this.log.info('[%s] ready at %s (Adaptive Lighting %s)', dev.name, dev.host, dev.adaptiveLighting !== false ? 'on' : 'off')
   }

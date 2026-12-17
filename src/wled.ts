@@ -20,6 +20,8 @@ export interface WledState {
 export interface WledPreset {
   id: number
   name: string
+  /** Effect of the preset's main segment; undefined for playlists and presets without segments. */
+  fx?: number
 }
 
 /** Main segment of a state (falls back to the first one). */
@@ -57,8 +59,17 @@ export function parseState(raw: unknown): WledState | undefined {
 /** /presets.json -> list of named presets (slot 0 is WLED's empty placeholder). */
 export function parsePresets(raw: unknown): WledPreset[] {
   if (!raw || typeof raw !== 'object') return []
-  return Object.entries(raw as Record<string, { n?: unknown }>)
-    .map(([k, v]) => ({ id: Number(k), name: typeof v?.n === 'string' ? v.n : '' }))
+  return Object.entries(raw as Record<string, { n?: unknown, mainseg?: unknown, seg?: unknown }>)
+    .map(([k, v]) => {
+      const preset: WledPreset = { id: Number(k), name: typeof v?.n === 'string' ? v.n : '' }
+      if (Array.isArray(v?.seg)) {
+        const segs = v.seg.filter((x): x is { id?: unknown, fx?: unknown } => !!x && typeof x === 'object')
+        const main = typeof v.mainseg === 'number' ? v.mainseg : 0
+        const seg = segs.find(x => x.id === main) ?? segs[0]
+        if (typeof seg?.fx === 'number') preset.fx = seg.fx
+      }
+      return preset
+    })
     .filter(p => Number.isInteger(p.id) && p.id > 0)
 }
 
@@ -202,7 +213,7 @@ export class WledClient extends EventEmitter {
           })
           if (!res.ok) throw new Error(`HTTP ${res.status}`)
           const reply: unknown = await res.json()
-          this.online = true
+          this.setOnline(true)
           if ('ps' in patch) {
             // The reply shows the state before the preset was loaded
             this.readAgain = true
@@ -211,7 +222,7 @@ export class WledClient extends EventEmitter {
             if (state) this.setState(state)
           }
         } catch (err) {
-          this.online = false
+          this.setOnline(false)
           this.readAgain = true
           this.log.warn('[%s] could not send %s: %s', this.label, JSON.stringify(patch), (err as Error).message)
         }
@@ -238,11 +249,11 @@ export class WledClient extends EventEmitter {
       const res = await fetch(`${this.base}/json/state`, { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const raw: unknown = await res.json()
-      this.online = true
+      this.setOnline(true)
       this.receive(raw)
       return true
     } catch (err) {
-      this.online = false
+      this.setOnline(false)
       this.log.debug('[%s] state poll failed: %s', this.label, (err as Error).message)
       return false
     }
@@ -265,6 +276,13 @@ export class WledClient extends EventEmitter {
     if (state) this.setState(state)
   }
 
+  /** Going unreachable and coming back is logged once each, at info (as homebridge-govee-direct does). */
+  private setOnline(online: boolean): void {
+    if (online === this.online) return
+    if (this.online !== undefined || !online) this.log.info('[%s] %s', this.label, online ? 'answering again' : 'not answering')
+    this.online = online
+  }
+
   private setState(state: WledState): void {
     const changed = JSON.stringify(state) !== JSON.stringify(this.state)
     this.state = state
@@ -285,7 +303,7 @@ export class WledClient extends EventEmitter {
     this.ws = ws
     ws.addEventListener('open', () => {
       this.log.debug('[%s] WebSocket connected', this.label)
-      this.online = true
+      this.setOnline(true)
       this.reconnectDelay = RECONNECT_MIN_MS
       clearInterval(this.pollTimer)
       this.pollTimer = undefined
