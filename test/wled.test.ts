@@ -119,3 +119,24 @@ test('getPresets marks presets whose effect reacts to sound (v/f flags in /json/
   const presets = await new WledClient('wled', log, 'test').getPresets()
   assert.deepEqual(presets.filter(p => p.music).map(p => p.name), ['Bars', 'Needle'])
 })
+
+test('getPresets asks again when WLED cuts the /json/fxdata reply short', async () => {
+  let asked = 0
+  globalThis.fetch = (async (url: string) => {
+    if (url.endsWith('/presets.json')) return new Response('{"1":{"n":"Bars","seg":[{"id":0,"fx":1}]}}')
+    return new Response(++asked <= 3 ? '["","Fade;!;!;2f"' : '["","Fade;!;!;2f"]')
+  }) as typeof fetch
+  const presets = await new WledClient('wled', log, 'test').getPresets()
+  assert.deepEqual(presets, [{ id: 1, name: 'Bars', fx: 1, music: true }])
+})
+
+test('getPresets does not repeat the question to a screen that does not answer', async () => {
+  let asked = 0
+  globalThis.fetch = (async (url: string) => {
+    if (url.endsWith('/presets.json')) return new Response('{}')
+    asked++
+    throw new Error('unreachable')
+  }) as typeof fetch
+  await assert.rejects(new WledClient('wled', log, 'test').getPresets(), /unreachable/)
+  assert.equal(asked, 1)
+})

@@ -125,6 +125,9 @@ export function predictState(state: WledState, patch: Patch): WledState {
 }
 
 const HTTP_TIMEOUT_MS = 4000
+/** Reads of /json/fxdata before giving up on cut-off replies, and the pause between them. */
+const FXDATA_ATTEMPTS = 8
+const FXDATA_RETRY_MS = 200
 const RECONNECT_MIN_MS = 2000
 const RECONNECT_MAX_MS = 60000
 /** WLED loads a preset asynchronously after answering; read the state again this long after. */
@@ -248,11 +251,26 @@ export class WledClient extends EventEmitter {
 
   async getPresets(): Promise<WledPreset[]> {
     const presets = parsePresets(await this.getJson('/presets.json'))
-    const fxdata = await this.getJson('/json/fxdata')
+    const fxdata = await this.getFxdata()
     if (Array.isArray(fxdata)) {
       for (const p of presets) if (p.fx !== undefined && reactsToSound(fxdata[p.fx])) p.music = true
     }
     return presets
+  }
+
+  /**
+   * WLED sometimes ends this chunked reply early (measured on v18: 13 of 50, up to 3 in a row),
+   * which leaves JSON that does not parse: ask again.
+   */
+  private async getFxdata(): Promise<unknown> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.getJson('/json/fxdata')
+      } catch (err) {
+        if (!(err instanceof SyntaxError) || attempt >= FXDATA_ATTEMPTS) throw err
+        await new Promise(r => setTimeout(r, FXDATA_RETRY_MS))
+      }
+    }
   }
 
   private async getJson(path: string): Promise<unknown> {
