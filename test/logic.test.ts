@@ -6,16 +6,42 @@ import { parsePresets, parseState, type WledState } from '../src/wled.js'
 
 const state = (ps: number, fx: number): WledState => ({ on: true, bri: 128, ps, mainseg: 0, seg: [{ id: 0, fx, col: [[1, 2, 3]] }] })
 
-test('buildInputs: Solid first, config order, names from config then device', () => {
+test('buildInputs: names from config then device, duplicates skipped, missing presets reported', () => {
   const device = [{ id: 6, name: 'Prometheus' }, { id: 7, name: 'Rain' }, { id: 3, name: 'Sound Bars' }]
-  const { inputs, missing } = buildInputs([7, { id: 6, name: 'Music' }, 3, 3, 99], device)
+  const { inputs, missing } = buildInputs([7, { id: 6, name: 'Glow' }, 3, 3, 99], device)
   assert.deepEqual(inputs, [
     { id: SOLID_INPUT_ID, name: 'Solid' },
+    { id: 6, name: 'Glow' },
     { id: 7, name: 'Rain' },
-    { id: 6, name: 'Music' },
     { id: 3, name: 'Sound Bars' },
   ])
   assert.deepEqual(missing, [99])
+})
+
+test('buildInputs: Solid first, the rest alphabetical whatever the config order, sound-reactive ones named "Music: ..."', () => {
+  const device = [
+    { id: 3, name: 'Sound Bars', music: true },
+    { id: 6, name: 'Prometheus', music: true },
+    { id: 8, name: 'Police Strobe' },
+    { id: 10, name: 'jar Rain' },
+    { id: 11, name: 'Jar Storm' },
+    { id: 12, name: 'Snowdrift' },
+    { id: 13, name: 'VU Meter', music: true },
+  ]
+  const { inputs } = buildInputs([12, 13, 3, 11, 6, 8, 10], device)
+  assert.deepEqual(inputs.map(i => i.name), [
+    'Solid', 'jar Rain', 'Jar Storm', 'Music: Prometheus', 'Music: Sound Bars', 'Music: VU Meter', 'Police Strobe', 'Snowdrift',
+  ])
+})
+
+test('buildInputs: Solid stays first under another name', () => {
+  const { inputs } = buildInputs([8], [{ id: 8, name: 'Aurora' }], 'White')
+  assert.deepEqual(inputs.map(i => i.name), ['White', 'Aurora'])
+})
+
+test('buildInputs: a name that already starts with "Music:" is not prefixed twice', () => {
+  const { inputs } = buildInputs([{ id: 3, name: 'music: Bars' }], [{ id: 3, name: 'Sound Bars', music: true }])
+  assert.equal(inputs[1].name, 'Music: Bars')
 })
 
 test('buildInputs without device list keeps every configured preset', () => {

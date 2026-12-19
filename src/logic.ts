@@ -10,9 +10,14 @@ export interface ModeInput {
   fx?: number
 }
 
+const MUSIC_PREFIX = 'Music: '
+const byName = new Intl.Collator('en', { sensitivity: 'base', numeric: true })
+
+const musicName = (name: string): string => MUSIC_PREFIX + name.replace(/^music:\s*/i, '')
+
 /**
- * Inputs of the Modes TV: "Solid" first, then the configured presets in config order.
- * Names come from the config, else from WLED, else "Preset <id>".
+ * Inputs of the Modes TV: "Solid" first, then the configured presets in alphabetical order.
+ * Names come from the config, else from WLED, else "Preset <id>"; sound-reactive ones start with "Music: ".
  * When the device's preset list is known, presets missing on the device are dropped (returned in `missing`).
  */
 export function buildInputs(
@@ -20,7 +25,7 @@ export function buildInputs(
   devicePresets: WledPreset[] | undefined,
   solidName = 'Solid',
 ): { inputs: ModeInput[], missing: number[] } {
-  const inputs: ModeInput[] = [{ id: SOLID_INPUT_ID, name: solidName }]
+  const presets: ModeInput[] = []
   const missing: number[] = []
   const seen = new Set<number>()
   for (const entry of configured ?? []) {
@@ -33,12 +38,14 @@ export function buildInputs(
     }
     seen.add(id)
     const cfgName = typeof entry === 'object' ? entry.name?.trim() : undefined
-    const input: ModeInput = { id, name: cfgName || onDevice?.name || `Preset ${id}` }
+    const name = cfgName || onDevice?.name || `Preset ${id}`
+    const input: ModeInput = { id, name: onDevice?.music ? musicName(name) : name }
     if (onDevice?.fx !== undefined) input.fx = onDevice.fx
-    inputs.push(input)
-    if (inputs.length > MAX_PRESET_INPUTS) break
+    presets.push(input)
+    if (presets.length >= MAX_PRESET_INPUTS) break
   }
-  return { inputs, missing }
+  presets.sort((a, b) => byName.compare(a.name, b.name) || a.id - b.id)
+  return { inputs: [{ id: SOLID_INPUT_ID, name: solidName }, ...presets], missing }
 }
 
 /** The input last confirmed by the device and the effect it runs: WLED forgets the preset ID on any change. */

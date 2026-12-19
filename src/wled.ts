@@ -22,6 +22,8 @@ export interface WledPreset {
   name: string
   /** Effect of the preset's main segment; undefined for playlists and presets without segments. */
   fx?: number
+  /** Set when that effect reacts to sound. */
+  music?: boolean
 }
 
 /** Main segment of a state (falls back to the first one). */
@@ -72,6 +74,13 @@ export function parsePresets(raw: unknown): WledPreset[] {
     })
     .filter(p => Number.isInteger(p.id) && p.id > 0)
 }
+
+/**
+ * True when an effect's /json/fxdata entry ("sliders;colours;palette;flags;defaults") carries the
+ * flag v (volume) or f (frequency): WLED's own page marks sound-reactive effects by the same flags.
+ */
+const reactsToSound = (fxdata: unknown): boolean =>
+  typeof fxdata === 'string' && /[vf]/.test(fxdata.split(';')[3] ?? '')
 
 /** A partial WLED /json/state body. */
 export type Patch = Record<string, unknown>
@@ -238,9 +247,18 @@ export class WledClient extends EventEmitter {
   }
 
   async getPresets(): Promise<WledPreset[]> {
-    const res = await fetch(`${this.base}/presets.json`, { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) })
+    const presets = parsePresets(await this.getJson('/presets.json'))
+    const fxdata = await this.getJson('/json/fxdata')
+    if (Array.isArray(fxdata)) {
+      for (const p of presets) if (p.fx !== undefined && reactsToSound(fxdata[p.fx])) p.music = true
+    }
+    return presets
+  }
+
+  private async getJson(path: string): Promise<unknown> {
+    const res = await fetch(`${this.base}${path}`, { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    return parsePresets(await res.json())
+    return res.json()
   }
 
   /** Reads the state over HTTP; returns false when the device did not answer. */

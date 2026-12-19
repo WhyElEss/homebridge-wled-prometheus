@@ -86,7 +86,7 @@ export class ModesAccessory {
         .setCharacteristic(C.InputSourceType, C.InputSourceType.APPLICATION)
         .setCharacteristic(C.CurrentVisibilityState, C.CurrentVisibilityState.SHOWN)
     }
-    // Home shows inputs in DisplayOrder: Solid first, then presets in config order
+    // Home shows inputs in DisplayOrder: the order of `inputs`
     const order = this.api.hap.encode(1, inputs.map(i => this.api.hap.writeUInt32(i.id)))
     this.service.updateCharacteristic(C.DisplayOrder, order.toString('base64'))
   }

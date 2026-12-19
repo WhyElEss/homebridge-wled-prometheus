@@ -21,7 +21,7 @@
             "name": { "title": "Name", "type": "string", "required": true, "placeholder": "Prometheus 1" },
             "host": { "title": "IP address or host", "type": "string", "required": true, "placeholder": "192.168.1.104" },
             "presets": {
-              "title": "Presets shown as Modes inputs (in this order)",
+              "title": "Presets shown as Modes inputs (Solid first, then alphabetical; sound-reactive ones are named Music: ...)",
               "type": "array",
               "items": {
                 "type": "object",

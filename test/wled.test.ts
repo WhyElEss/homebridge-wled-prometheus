@@ -102,3 +102,20 @@ test('queue: a failed request marks the device offline', async () => {
   assert.equal(client.busy, false)
   client.stop()
 })
+
+test('getPresets marks presets whose effect reacts to sound (v/f flags in /json/fxdata)', async () => {
+  const replies: Record<string, unknown> = {
+    '/presets.json': {
+      0: {},
+      1: { n: 'Bars', seg: [{ id: 0, fx: 1 }] },
+      2: { n: 'Needle', seg: [{ id: 0, fx: 2 }] },
+      3: { n: 'Fever', seg: [{ id: 0, fx: 3 }] },
+      4: { n: 'Plain', seg: [{ id: 0, fx: 0 }] },
+      5: { n: 'List', playlist: {} },
+    },
+    '/json/fxdata': ['', 'Fade;!;!;2f;c1=255', 'Speed;;;2v;sx=1', 'vivid,fever;!;!;2;pal=5'],
+  }
+  globalThis.fetch = (async (url: string) => new Response(JSON.stringify(replies[new URL(url).pathname]))) as typeof fetch
+  const presets = await new WledClient('wled', log, 'test').getPresets()
+  assert.deepEqual(presets.filter(p => p.music).map(p => p.name), ['Bars', 'Needle'])
+})
